@@ -13,9 +13,7 @@ observation dicts and returns actions/decisions — so that a
 
 import numpy as np
 
-from env.grid_env import ACTION_UP, ACTION_DOWN, ACTION_LEFT, ACTION_RIGHT, ACTION_STAY
-
-_MOVE_ACTIONS = (ACTION_UP, ACTION_DOWN, ACTION_LEFT, ACTION_RIGHT)
+from agents.heuristics import greedy_action_toward_goal, manhattan_distance, qtable_action_toward_goal
 
 
 class ReactiveAgent:
@@ -29,9 +27,14 @@ class ReactiveAgent:
         randomness (float): Probability in [0, 1] of taking a random valid
             move instead of the greedy move, used to avoid deadlocks where
             two agents repeatedly block each other.
+        q_table: Optional trained Q-table (see ``agents.qlearning``). When
+            provided, movement uses this learned policy instead of the
+            greedy heuristic — used to check whether the communication
+            trigger comparison holds under a trained, not scripted,
+            controller.
     """
 
-    def __init__(self, agent_id, goal, comm_radius=2, randomness=0.1, seed=None):
+    def __init__(self, agent_id, goal, comm_radius=2, randomness=0.1, seed=None, q_table=None):
         """Initializes the agent.
 
         Args:
@@ -41,22 +44,21 @@ class ReactiveAgent:
                 triggers communication.
             randomness: Chance of ignoring the greedy heuristic and picking
                 a random move instead, to reduce the odds of two agents
-                getting stuck oscillating against each other.
+                getting stuck oscillating against each other. Ignored if
+                ``q_table`` is provided.
             seed: Optional seed for this agent's private RNG.
+            q_table: Optional trained Q-table; if given, movement is
+                learned rather than heuristic (see ``agents.qlearning``).
         """
         self.agent_id = agent_id
         self.goal = tuple(goal)
         self.comm_radius = comm_radius
         self.randomness = randomness
         self.rng = np.random.default_rng(seed)
+        self.q_table = q_table
 
     def act(self, position):
-        """Chooses a movement action using a greedy Manhattan-distance heuristic.
-
-        With probability ``randomness`` a uniformly random move action is
-        taken instead, to help break deadlocks. Otherwise, the agent picks
-        the move (among up/down/left/right/stay) that most reduces the
-        Manhattan distance to its goal; if already at the goal, it stays.
+        """Chooses a movement action: learned (if a Q-table was given) or greedy heuristic.
 
         Args:
             position: (x, y) current position of this agent.
@@ -64,32 +66,18 @@ class ReactiveAgent:
         Returns:
             int: One of the ACTION_* constants from ``env.grid_env``.
         """
-        position = tuple(position)
-        if position == self.goal:
-            return ACTION_STAY
-
-        if self.rng.random() < self.randomness:
-            return int(self.rng.choice(_MOVE_ACTIONS))
-
-        best_action = ACTION_STAY
-        best_distance = self._manhattan_distance(position, self.goal)
-
-        for action in _MOVE_ACTIONS:
-            candidate = self._apply_action(position, action)
-            distance = self._manhattan_distance(candidate, self.goal)
-            if distance < best_distance:
-                best_distance = distance
-                best_action = action
-
-        return best_action
+        if self.q_table is not None:
+            return qtable_action_toward_goal(position, self.goal, self.q_table)
+        return greedy_action_toward_goal(position, self.goal, self.rng, self.randomness)
 
     def should_communicate(self, own_position, other_positions):
         """Reactive communication rule: broadcast if anyone is currently within range.
 
         This computes proximity itself (rather than trusting a pre-filtered
         list) so the rule is self-contained, independently testable, and a
-        direct point of comparison for the later predictive rule, which will
-        have the same signature but check *forecasted* positions instead.
+        direct point of comparison for the predictive rule, which has the
+        same signature but checks *forecasted* positions instead (see
+        ``agents.predictive_agent.PredictiveAgent``).
 
         Args:
             own_position: (x, y) current position of this agent.
@@ -103,24 +91,6 @@ class ReactiveAgent:
         positions = other_positions.values() if isinstance(other_positions, dict) else other_positions
         own_position = tuple(own_position)
         for pos in positions:
-            if self._manhattan_distance(own_position, tuple(pos)) <= self.comm_radius:
+            if manhattan_distance(own_position, tuple(pos)) <= self.comm_radius:
                 return True
         return False
-
-    @staticmethod
-    def _manhattan_distance(pos_a, pos_b):
-        """Returns the Manhattan distance between two (x, y) positions."""
-        return abs(pos_a[0] - pos_b[0]) + abs(pos_a[1] - pos_b[1])
-
-    @staticmethod
-    def _apply_action(position, action):
-        """Returns the position that would result from applying an action, unclamped."""
-        deltas = {
-            ACTION_UP: (0, -1),
-            ACTION_DOWN: (0, 1),
-            ACTION_LEFT: (-1, 0),
-            ACTION_RIGHT: (1, 0),
-            ACTION_STAY: (0, 0),
-        }
-        dx, dy = deltas[action]
-        return position[0] + dx, position[1] + dy

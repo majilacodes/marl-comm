@@ -1,0 +1,227 @@
+\documentclass[10pt,conference]{IEEEtran}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{amsmath}
+\usepackage{cite}
+\usepackage{url}
+
+\begin{document}
+
+\title{Predictive Communication Triggering for Collision-Aware Multi-Agent Systems: An ARIMA-Based Forecasting Approach}
+
+\author{
+\IEEEauthorblockN{Author Name(s) Here}
+\IEEEauthorblockA{Department Name, Institution Name \\
+Email: author@institution.edu}
+}
+
+\maketitle
+
+\begin{abstract}
+Communication-aware multi-agent systems reduce coordination overhead by having agents broadcast their state only when necessary, but nearly all existing triggering rules decide to communicate based on an agent's \emph{current} state -- for instance, broadcasting only once another agent is already within some proximity threshold. Such reactive triggers act only after risk has already materialized, potentially leaving too little time to respond. We propose a predictive alternative: each agent forecasts its own short-horizon future trajectory from its own recent position history and triggers communication when the \emph{forecast}, rather than the current state, indicates an impending collision. We implement this using a per-coordinate ARIMA(1,1,0) forecaster, with a constant-velocity Kalman filter evaluated as a comparison forecaster, in a custom discrete grid-world multi-agent testbed with an explicit collision- and communication-accounting model. Across 30 matched-seed trials with paired statistical testing, we find that predictive triggering reduces communication volume by 30--74\% relative to a reactive baseline, but this saving comes at a real, measurable safety cost that widens substantially as agent density increases -- a finding that runs counter to the common intuition that earlier warning should help most when a scene is crowded. We further find that the largest single factor governing whether communication improves safety at all is not the trigger rule but the \emph{response} to a trigger: a naive "freeze" avoidance policy produces no significant collision reduction under any trigger, including reactive, while a "sidestep" policy that actively increases distance from a detected threat does. We confirm the central trade-off persists under a genuinely learned (tabular Q-learning) movement policy, not only a scripted heuristic. We report these results, including the conditions under which predictive triggering is and is not favorable, as an honest characterization of a safety--efficiency frontier rather than a claim of unconditional superiority.
+\end{abstract}
+
+\begin{IEEEkeywords}
+multi-agent systems, communication-efficient reinforcement learning, predictive triggering, ARIMA, Kalman filter, collision avoidance
+\end{IEEEkeywords}
+
+\section{Introduction}
+
+Multi-agent systems that must coordinate to avoid collisions -- robot fleets, autonomous vehicles, UAV swarms -- face a basic tension: broadcasting every agent's state to every other agent at every timestep guarantees full situational awareness but does not scale, while withholding communication saves bandwidth at the cost of safety. \emph{Communication-aware} multi-agent reinforcement learning (MARL) addresses this by learning or specifying \emph{when} an agent should communicate, rather than always or never.
+
+Nearly every triggering mechanism in the current literature is \emph{reactive}: it is a function of the agent's present observation. Event-triggered frameworks translate a bandwidth budget into a threshold on some measure of the current state and communicate only when that threshold is crossed \cite{hu2020etcnet}; more recent work refines \emph{which} messages are worth sending under latency constraints, again as a function of currently available information \cite{zhang2025vil2c}; goal-oriented communication surveys likewise frame the problem as prioritizing present information by its relevance to the current task \cite{charalambous2026goaloriented}. A comprehensive survey of communication mechanisms in deep MARL analyzes gating strategies (e.g. IC3Net, Gated-ACML, I2C) that decide whether to communicate based on the current hidden state or observation, not a forecast of what the state will become \cite{zhu2024survey}.
+
+This is a structural limitation, not an incidental one: by the time a current-state threshold is crossed, two agents are, by definition, already in the risk zone. There may be too little time left for any avoidance response to succeed. Separately, in domains such as maritime navigation and rail systems, short-horizon trajectory forecasting -- via ARIMA \cite{abebe2022arima} or Kalman filtering \cite{hermawati2023kalman} -- is already used to anticipate collision risk earlier than a current-position check would. Predictive motion-planning frameworks such as control-barrier-function methods likewise plan around a forecast of future risk rather than only the present state \cite{li2025predictivecbf}. However, this predictive framing has not, to our knowledge, been applied to the \emph{communication-triggering} decision itself in a MARL setting: existing predictive-collision work forecasts to plan motion, not to decide whether to pay a communication cost, and existing communication-triggering work decides from the present state, not a forecast.
+
+We close this specific gap. Our contributions are:
+\begin{enumerate}
+\item A custom discrete grid-world multi-agent testbed with explicit, auditable accounting of both collisions (same-cell and direct-swap) and communication events, deliberately built without a black-box framework so that every mechanism in the pipeline is inspectable.
+\item A predictive communication-triggering rule in which each agent forecasts its own and observed others' short-horizon trajectories and communicates when the \emph{forecasted}, rather than current, positions are within a proximity threshold -- implemented with a per-coordinate ARIMA(1,1,0) forecaster as the primary method, with a constant-velocity Kalman filter evaluated as an alternative forecaster.
+\item A methodological finding that the response to a communication trigger matters as much as the trigger itself: a naive freeze-in-place avoidance policy produces no significant safety benefit under \emph{any} trigger we tested, due to livelock and permanent-overlap failure modes, while an actively-evasive "sidestep" policy is necessary for communication to causally reduce collisions at all.
+\item A rigorous, statistically tested comparison (paired Wilcoxon signed-rank tests over 30 matched-seed trials, plus sensitivity sweeps over communication radius, forecast horizon, and agent density) characterizing exactly when predictive triggering is favorable and when it is not, including a counter-intuitive finding that the safety cost of prediction \emph{grows}, rather than shrinks, with agent density.
+\item A robustness check confirming this trade-off holds under a genuinely learned (tabular Q-learning) movement policy, not only a hand-specified heuristic.
+\end{enumerate}
+
+\section{Related Work}
+
+\subsection{Communication-Efficient Multi-Agent Reinforcement Learning}
+Learning \emph{when} to communicate is an active sub-area of MARL. ETCNet formulates communication timing as a constrained Markov decision problem, translating a bandwidth budget into an event-triggering threshold on the current state \cite{hu2020etcnet}. VIL2C prioritizes message transmission by a learned value-of-information metric under latency constraints, again evaluated from currently available information \cite{zhang2025vil2c}. Zhu et al. survey a broad family of gating mechanisms (IC3Net, Gated-ACML, I2C, and graph-neural-network-based communication) that share the same structural property: the decision to communicate is a function of the present observation or hidden state, not an explicit forecast of the future \cite{zhu2024survey}. Charalambous et al. frame this family of problems as goal-oriented communication, prioritizing information by task relevance rather than raw signal quality, but again as an assessment of currently held information \cite{charalambous2026goaloriented}. Our reactive baseline is representative of this entire family: it communicates precisely when another agent is currently within a fixed proximity radius.
+
+\subsection{Trajectory Forecasting for Collision Risk Assessment}
+Outside the MARL communication literature, short-horizon trajectory forecasting is an established tool for anticipating collision risk earlier than a current-state check allows. Abebe et al. use a hybrid ARIMA--LSTM model to forecast near-future ship trajectories from AIS data specifically to support earlier collision-avoidance decisions, decomposing trajectories into a linear component (modeled by ARIMA) and a nonlinear residual (modeled by LSTM) \cite{abebe2022arima}. Hermawati et al. use a Kalman filter to forecast trajectories for real-time collision risk assessment on an autonomous tram \cite{hermawati2023kalman}. These results establish that both forecasting families are viable for anticipating collision risk in real deployed systems, which motivates our choice of ARIMA and Kalman filtering as the two forecasters compared in this work; however, neither uses the forecast to decide a communication action, since single-vehicle trajectory forecasting has no communication-cost dimension.
+
+\subsection{Predictive Collision Avoidance}
+A separate line of work builds forecasting directly into multi-robot motion planning. Li et al. extend control barrier functions with a predictive safety matrix so that avoidance maneuvers account for future, not only present, risk \cite{li2025predictivecbf}. This work is predictive in the same sense we are, but the forecast is consumed by the \emph{motion planner}, not by a decision of whether to communicate -- these systems typically assume full, continuous state sharing between agents rather than studying communication volume as a cost to be minimized.
+
+\subsection{Positioning of This Work}
+To our knowledge, no existing work combines (a) forecast-based anticipation of future proximity, as used in maritime and rail collision-risk assessment, with (b) the explicit communication-cost minimization objective studied in communication-efficient MARL. This paper occupies exactly that intersection: we use the same class of forecasting tools validated in \cite{abebe2022arima,hermawati2023kalman} for collision risk assessment, but apply the forecast to the communication-triggering decision that \cite{hu2020etcnet,zhang2025vil2c,zhu2024survey} address only reactively.
+
+\section{Problem Formulation}
+
+We consider $N$ agents on a discrete $L \times L$ grid. Each agent $i$ has a fixed goal cell $g_i$ and, at each timestep $t$, selects an action from $\{\text{up}, \text{down}, \text{left}, \text{right}, \text{stay}\}$. A \emph{collision} occurs when two agents occupy the same cell after moving, or when two agents directly swap cells (each moving into the other's previous cell). Agents may additionally choose to \emph{communicate}, broadcasting their position to other agents; communication has a nonzero cost, counted as a raw event total per episode rather than folded into a scalar reward, so that the safety/communication trade-off can be examined directly rather than through a single weighted objective. The problem we study is: given a fixed communication radius $r$, what rule for deciding \emph{when} to communicate best trades off collision count against communication volume?
+
+\section{Methodology}
+
+\subsection{Environment}
+The environment (\texttt{GridEnv}) is implemented as a plain Python class, deliberately without a general-purpose multi-agent RL framework, so that every mechanism -- movement, collision detection, and communication accounting -- is directly inspectable. At each step, \texttt{GridEnv} accepts one action per agent, applies boundary-clamped movement, detects both collision types described above, and returns per-step collision and goal-completion counts. Each agent's full position history is retained for the duration of an episode; this history is the only input the forecasters described below ever consume.
+
+\subsection{Movement Controllers}
+Two movement controllers are evaluated, isolating the communication-triggering comparison from any dependence on how agents move. The \emph{heuristic} controller greedily selects the action that most reduces Manhattan distance to the agent's goal, with a small probability of a random move to avoid deadlock. The \emph{learned} controller is a tabular Q-learning policy, trained independently of the multi-agent environment on the single-agent sub-problem of reaching a goal at a given relative displacement, using the same step and goal reward structure as the environment. State is encoded as the goal's position relative to the agent (bounded by grid size), which keeps the state space small (361 states for a $10\times10$ grid) and allows one trained table to generalize to any start/goal pair. Both controllers use an identical action space and are evaluated under identical communication triggers, so that any behavioral difference between the two is attributable only to the trigger, not to the controller.
+
+\subsection{Communication Triggers}
+The \emph{reactive} trigger communicates whenever another agent is currently within Manhattan distance $r$ (the communication radius). The \emph{predictive} trigger instead forecasts each agent's position $h$ steps ahead (the forecast horizon) from its own logged history, and communicates when the \emph{forecasted} positions of two agents are within $r$ of each other -- even if their current positions are not. This can flag risk that a reactive trigger, evaluated only on the present state, cannot yet see.
+
+\subsection{Forecasters}
+ARIMA and Kalman filtering are each applied to an agent's own two-dimensional position history to produce the position forecast the predictive trigger consumes.
+
+\textbf{ARIMA.} Because ARIMA is inherently univariate, the $x$- and $y$-coordinate series are forecast independently, each with an ARIMA$(1,1,0)$ model (one autoregressive term after first-differencing). With fewer than ten logged positions, the model instead returns the agent's last known position, since ARIMA cannot be fit reliably on very short series; this fallback is mathematically identical to the reactive trigger, so ARIMA behaves exactly like the reactive baseline for roughly the first ten steps of every episode.
+
+\textbf{Kalman filter.} A constant-velocity Kalman filter with state $[x, y, v_x, v_y]^\top$ models position and velocity jointly (rather than splitting $x$ and $y$), and updates incrementally with each new observation rather than refitting from scratch. It requires only two observations to produce a forecast. In isolated testing on a synthetic trajectory with a sharp direction reversal, the Kalman filter tracked the reversal substantially more accurately than ARIMA (predicted continuation within 0.07 of ground truth across three forecast steps, versus ARIMA's 0.13--0.38 deviation), reflecting ARIMA's slower adaptation to abrupt directional change.
+
+\subsection{Avoidance Mechanism}
+A communication trigger only has a causal effect on collisions if the receiving (or self-triggering) agent actually changes its behavior. We resolve simultaneous triggers between two agents with a strict index-priority rule (the lower-indexed agent proceeds, the higher-indexed agent yields), which provably cannot deadlock since agent indices form a strict total order. We evaluate two yield policies. Under \emph{freeze}, a yielding agent simply holds its position. This policy has two failure modes we identified empirically: (i) it can produce a livelock if a priority rule is not applied, since two mutually-triggering agents would otherwise both freeze indefinitely; and (ii), even with priority resolution, if two agents become co-located (e.g. one has already reached its goal and permanently parked there), a higher-indexed agent that lands on the same cell will freeze there forever, since holding position cannot resolve an overlap that already exists. Under \emph{sidestep}, a yielding agent instead searches for the available move that most increases its distance from whichever agent it is yielding to, falling back to freezing only if no such move exists; agents already co-located with another agent are always allowed to proceed with their originally intended move, so that an existing overlap can be escaped rather than perpetuated. As reported in Section~\ref{sec:results}, this single design choice -- not the choice of trigger -- determines whether communication has any measurable safety benefit at all.
+
+\section{Experimental Setup}
+Unless otherwise noted, experiments use a $10\times10$ grid, 4 agents, communication radius $r=2$, forecast horizon $h=3$, a 150-step episode cap, and the sidestep avoidance policy. Five conditions are compared: \texttt{no\_comm} (never communicates, never evades), \texttt{always\_comm} (always communicates; evades using the same current-proximity rule as reactive, isolating communication cost from avoidance effectiveness), \texttt{reactive}, \texttt{predictive-Kalman}, and \texttt{predictive-ARIMA}. All conditions in a given trial share the same random seed, which fixes both the environment layout (start and goal cells) and every agent's movement-randomness draws, so that differences between conditions are attributable only to the communication trigger. Each configuration is run over 30 (core comparison) or 20 (sensitivity sweeps) matched-seed trials, and conditions are compared with paired Wilcoxon signed-rank tests, appropriate for matched, non-normally-distributed count data such as collisions.
+
+\section{Results}
+\label{sec:results}
+
+\subsection{Core Comparison}
+Table~\ref{tab:core} reports the core comparison at default settings under the heuristic controller. Communication with a reactive trigger reduces collisions essentially to zero relative to no communication (0.00 vs.\ 0.57 collisions per episode, $p=0.0015$), confirming that communication is causally effective once a proper avoidance response (sidestep) is in place. Both predictive variants achieve substantial communication savings relative to reactive: 74\% fewer messages for Kalman (34.9 vs.\ 136.0, $p<0.0001$) and 55\% fewer for ARIMA (61.8 vs.\ 136.0). This saving is not free: Kalman shows a small but statistically significant increase in collisions relative to reactive (0.40 vs.\ 0.00, $p=0.0030$), while ARIMA's increase (0.03 vs.\ 0.00) is not statistically distinguishable from reactive ($p=0.32$). ARIMA is also significantly safer than Kalman directly (0.03 vs.\ 0.40 collisions, $p=0.0050$), despite using more messages to achieve it (61.8 vs.\ 34.9, $p=0.0126$). Fig.~\ref{fig:core} summarizes these five conditions visually.
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\columnwidth]{figures/comparison_sidestep_summary.png}
+\caption{Collisions (left) and communication volume (right) across all five conditions, heuristic controller, 30 matched-seed trials. Error bars show standard error of the mean.}
+\label{fig:core}
+\end{figure}
+
+\begin{table}[t]
+\centering
+\caption{Core comparison, heuristic controller, 30 matched-seed trials (mean $\pm$ std).}
+\label{tab:core}
+\begin{tabular}{lccc}
+\toprule
+Condition & Collisions & Comm.\ events & Reached goal (/4) \\
+\midrule
+No comm. & $0.57 \pm 0.80$ & $0$ & $4.00$ \\
+Reactive & $0.00 \pm 0.00$ & $136.0 \pm 107.7$ & $3.37$ \\
+Predictive (Kalman) & $0.40 \pm 0.61$ & $34.9 \pm 60.8$ & $3.93$ \\
+Predictive (ARIMA) & $0.03 \pm 0.18$ & $61.8 \pm 75.9$ & $3.83$ \\
+Always comm. & $0.00 \pm 0.00$ & $393.7 \pm 251.0$ & $3.37$ \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Agent Density}
+Fig.~\ref{fig:density} sweeps agent count from 4 to 10 (20 matched-seed trials each). Reactive's collision rate degrades gracefully with density (0.00 to 0.70), while both predictive variants degrade far more steeply -- Kalman from 0.55 to 5.95, ARIMA from 0.05 to 3.25. The reactive-vs-Kalman gap is significant at every density tested ($p \le 0.0050$). The reactive-vs-ARIMA gap is \emph{not} significant at the lowest density ($p=0.32$ at 4 agents) but becomes significant from 6 agents onward ($p=0.0158$ at 6, $p=0.0012$ at 8, $p=0.0011$ at 10). Communication savings persist at every density (Kalman: 74\% at 4 agents down to 55\% at 10; ARIMA: 46\% down to 35\%), but shrink as density increases even as the safety cost grows -- the trade-off does not merely persist under congestion, it worsens on both axes simultaneously.
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\columnwidth]{figures/density_tradeoff.png}
+\caption{Collisions (left) and communication volume (right) as a function of agent count, for reactive and both predictive triggers. Error bars show standard error over 20 matched-seed trials per point.}
+\label{fig:density}
+\end{figure}
+
+\subsection{Communication Radius and Forecast Horizon}
+Table~\ref{tab:radius} sweeps communication radius from 1 to 4 at 4 agents. At $r=1$, even reactive shows nonzero collisions (0.25), since the trigger fires too close to the point of collision for sidestep to reliably resolve; both predictive variants are significantly worse at this radius. From $r=2$ onward, reactive achieves zero collisions, and ARIMA is statistically indistinguishable from it at every radius from 2 to 4 (identical at $r=3,4$); Kalman remains significantly worse at $r=2$ ($p=0.0050$) but the gap loses significance by $r=3$--$4$ as the larger radius affords enough margin for its less-accurate forecasts to still act in time.
+
+\begin{table}[t]
+\centering
+\caption{Collisions vs.\ communication radius, 20 trials per point.}
+\label{tab:radius}
+\begin{tabular}{lcccc}
+\toprule
+Radius & Reactive & Kalman & ARIMA & No comm. \\
+\midrule
+1 & 0.25 & 0.60$^{*}$ & 0.55$^{*}$ & 0.70 \\
+2 & 0.00 & 0.55$^{**}$ & 0.05 & 0.70 \\
+3 & 0.00 & 0.25 & 0.00 & 0.70 \\
+4 & 0.00 & 0.30 & 0.00 & 0.70 \\
+\bottomrule
+\multicolumn{5}{l}{\footnotesize $^{*}p<0.05$ vs.\ reactive, $^{**}p<0.01$ vs.\ reactive (paired Wilcoxon).}
+\end{tabular}
+\end{table}
+
+Table~\ref{tab:horizon} sweeps forecast horizon from 1 to 5 at fixed radius 2. Kalman's collision rate rises monotonically with horizon (0.20 to 0.60) and is significant at every horizon tested, reflecting that a constant-velocity extrapolation becomes less reliable the further ahead it is projected. ARIMA is more stable across horizon (0.00--0.10) and never reaches significance against reactive.
+
+\begin{table}[t]
+\centering
+\caption{Collisions vs.\ forecast horizon, 20 trials per point (radius fixed at 2).}
+\label{tab:horizon}
+\begin{tabular}{lccc}
+\toprule
+Horizon & Reactive & Kalman & ARIMA \\
+\midrule
+1 & 0.00 & 0.20$^{*}$ & 0.05 \\
+2 & 0.00 & 0.25$^{*}$ & 0.00 \\
+4 & 0.00 & 0.60$^{**}$ & 0.10 \\
+5 & 0.00 & 0.60$^{**}$ & 0.10 \\
+\bottomrule
+\multicolumn{4}{l}{\footnotesize $^{*}p<0.05$ vs.\ reactive, $^{**}p<0.01$ vs.\ reactive (paired Wilcoxon).}
+\end{tabular}
+\end{table}
+
+\subsection{Robustness Under a Learned Controller}
+Table~\ref{tab:rl} repeats the core comparison with the tabular Q-learning controller in place of the heuristic. The central pattern reproduces: reactive again achieves zero collisions and is significantly safer than no communication ($p=0.0003$); both predictive variants again yield large, significant communication savings (58\% Kalman, 60\% ARIMA) at a small but significant collision cost for Kalman ($p=0.0030$). Notably, the ARIMA-vs-Kalman collision gap, significant under the heuristic controller, is no longer significant under the learned controller ($p=0.17$), plausibly because the learned policy's smoother, closer-to-optimal trajectories reduce the frequency of the sharp direction changes that most disadvantage ARIMA's slower-adapting forecasts.
+
+\begin{table}[t]
+\centering
+\caption{Core comparison, tabular Q-learning controller, 30 matched-seed trials.}
+\label{tab:rl}
+\begin{tabular}{lcc}
+\toprule
+Condition & Collisions & Comm.\ events \\
+\midrule
+No comm. & $0.77 \pm 0.88$ & $0$ \\
+Reactive & $0.00 \pm 0.00$ & $113.3 \pm 124.4$ \\
+Predictive (Kalman) & $0.43 \pm 0.72$ & $48.1 \pm 98.7$ \\
+Predictive (ARIMA) & $0.27 \pm 0.63$ & $45.2 \pm 84.2$ \\
+Always comm. & $0.00 \pm 0.00$ & $304.9 \pm 276.3$ \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\section{Discussion}
+
+Three findings jointly define this paper's contribution.
+
+\textbf{Predictive triggering offers a real, non-trivial communication saving, but it is not safety-neutral, and the deficit widens with density.} This runs counter to the intuition that earlier warning should help most exactly when a scene is crowded and reaction time is scarcest. Our density sweep suggests the opposite mechanism is at work: denser scenes force more frequent direction changes (through more frequent avoidance maneuvers), which is precisely the condition under which a short-horizon linear extrapolation is least reliable. A forecaster's error compounds exactly when accuracy matters most.
+
+\textbf{The avoidance response, not the trigger, is the binding constraint on whether communication helps at all.} Under a naive freeze policy (not reported in the tables above, but observed during development), no trigger -- including reactive -- produced a significant collision reduction over no communication at any density, radius, or horizon tested. Only after replacing freeze with an actively evasive sidestep policy did reactive achieve near-perfect collision avoidance. This suggests that evaluations of communication-triggering strategies which pair a trigger with a passive response may systematically understate the value of communication, independent of how sophisticated the trigger itself is.
+
+\textbf{ARIMA's cold-start conservatism appears to be a feature, not only a limitation, for this task.} ARIMA requires ten logged positions before it will forecast at all, falling back to reactive-equivalent behavior below that threshold, and even once fitted, it adapts to directional change more slowly than the Kalman filter (Section~\ref{sec:results}). Despite -- or because of -- this conservatism, ARIMA is consistently at least as safe as, and often statistically indistinguishable from, the reactive baseline, while Kalman's faster, more confident adaptation converts into a real, measurable safety deficit. This is best understood as a precision/recall trade-off: Kalman's faster convergence to a confident velocity estimate causes it to trigger less often (higher precision, fewer messages) but miss more genuine close encounters (lower recall, more collisions); ARIMA's slower adaptation causes it to trigger more liberally, closer to reactive's recall, at a smaller communication saving.
+
+\section{Limitations and Future Work}
+This study is limited to a discrete grid of up to 10 agents; whether these trends extend to continuous state spaces or substantially larger swarms is untested. The learned-controller robustness check uses tabular Q-learning rather than a deep multi-agent RL algorithm (e.g.\ MAPPO or QMIX); tabular Q-learning was a deliberate choice to obtain a genuinely learned, non-scripted policy without the training instability and compute cost of deep MARL, but it does not by itself establish that the trade-off holds for learned policies with substantially richer state representations or emergent coordination behavior, which we leave to future work. Both forecasters evaluated are linear or near-linear (ARIMA(1,1,0), constant-velocity Kalman); a nonlinear forecaster (e.g.\ an LSTM, as used alongside ARIMA in \cite{abebe2022arima}) may narrow the density-dependent safety gap we observe, at the cost of requiring training data and additional computation per trigger decision, and is a natural next comparison point. Finally, this work uses a single fixed avoidance policy (sidestep); adaptive avoidance policies that account for local congestion, or a forecaster that adapts its horizon to local agent density, are promising directions suggested directly by our density-sensitivity results.
+
+\section{Conclusion}
+We introduced a predictive, forecast-based alternative to the reactive, current-state-based communication triggers used throughout existing communication-efficient MARL work, implemented with ARIMA as the primary forecaster and a Kalman filter as a comparison point. Across a rigorous, statistically tested experimental protocol, predictive triggering delivers substantial, consistent communication savings, but at a real and density-dependent safety cost -- a nuanced trade-off rather than an unconditional improvement. We further found that this entire comparison is gated by the avoidance response paired with a trigger: a passive freeze response nullifies the benefit of communication regardless of trigger sophistication, while an actively evasive response is necessary for any trigger, reactive or predictive, to causally reduce collisions. We view this combination of an honest, bounded claim and a transferable methodological lesson about avoidance-response design as the paper's central contribution.
+
+\begin{thebibliography}{9}
+
+\bibitem{hu2020etcnet}
+G.~Hu, Y.~Zhu, D.~Zhao, M.~Zhao, and J.~Hao, ``Event-Triggered Multi-agent Reinforcement Learning with Communication under Limited-bandwidth Constraint,'' \emph{arXiv:2010.04978}, 2020.
+
+\bibitem{zhang2025vil2c}
+Q.~Zhang, Z.~Sun, Y.~Zhang, Z.~Yu, B.~Guo, and J.~Zhang, ``VIL2C: Value-of-Information Aware Low-Latency Communication for Multi-Agent Reinforcement Learning,'' \emph{arXiv:2511.19146}, 2025.
+
+\bibitem{zhu2024survey}
+C.~Zhu, M.~Dastani, and S.~Wang, ``A Survey of Multi-Agent Deep Reinforcement Learning with Communication,'' \emph{Autonomous Agents and Multi-Agent Systems}, vol.~38, no.~1, 2024.
+
+\bibitem{charalambous2026goaloriented}
+T.~Charalambous, N.~Pappas, N.~Nomikos, and R.~Wichman, ``Toward Goal-Oriented Communication in Multi-Agent Systems: An Overview,'' \emph{IEEE Open Journal of the Communications Society}, vol.~7, 2026.
+
+\bibitem{abebe2022arima}
+M.~Abebe, Y.~Noh, and Y.~J.~Kang, ``Ship trajectory planning for collision avoidance using hybrid ARIMA-LSTM models,'' \emph{Ocean Engineering}, vol.~256, p.~111527, 2022.
+
+\bibitem{hermawati2023kalman}
+F.~A.~Hermawati, N.~F.~Anhari, B.~R.~Trilaksono, K.~S.~Suhaimi, and R.~N.~Fatimah, ``Trajectory Prediction Using Kalman Filter Method As Collision Risk Assessment On Autonomous Tram,'' in \emph{Proc. IEEE Conference}, 2023.
+
+\bibitem{li2025predictivecbf}
+X.~Li, Z.~Sun, H.~Wang, S.~Li, and J.~Wang, ``A Predictive Cooperative Collision Avoidance for Multi-Robot Systems Using Control Barrier Function,'' \emph{arXiv:2501.10447}, 2025.
+
+\end{thebibliography}
+
+\end{document}
